@@ -14,12 +14,9 @@ permissions:
   id-token: write
 
 jobs:
-  build-and-deploy:
+  build:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     env:
       NEXT_PUBLIC_SITE_URL: https://imreese.github.io
       NEXT_PUBLIC_GOATCOUNTER_URL: ${{ vars.GOATCOUNTER_URL }}
@@ -58,6 +55,25 @@ jobs:
         with:
           path: ./out
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.retry.outputs.page_url || steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy
         id: deployment
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      # The artifact listing can lag behind a successful upload, and Pages
+      # deployment itself can fail transiently. Retry the same artifact once.
+      - name: Wait before retrying deployment
+        if: ${{ steps.deployment.outcome == 'failure' }}
+        run: sleep 60
+
+      - name: Retry deploy
+        id: retry
+        if: ${{ steps.deployment.outcome == 'failure' }}
         uses: actions/deploy-pages@v5
