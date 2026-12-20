@@ -1,0 +1,130 @@
+---
+title: '用 Tushare 核对 A 股日线缺口，停牌、漏数与空结果怎么区分？'
+description: '从四只虚构股票出发，用 daily 和 suspend_d 做一张逐日对账表，复现一条缺失日线如何改变排名，并给出可以离线运行的 Python 示例。'
+author: 'Reese'
+date: '2026-12-20'
+language: 'zh-CN'
+topics:
+  - Tushare
+  - Python
+  - data-quality
+category: 'engineering-notes'
+featured: false
+---
+
+假设收盘后要从四只股票中挑出涨幅最高的两只。A 涨了 3%，B 涨了 2%，C 和 D 没出现在当天的行情表里。直接对返回结果排序，程序会很有把握地给出 A 和 B。
+
+第二天，数据源补回了 D 的日线，涨幅是 4%。C 确实整日停牌。代码和参数都没改，前两名却变成了 D 和 A。
+
+这类问题最容易漏过测试。HTTP 请求成功，返回的每一行价格都合法，排序也没错。真正少做的一步，是在排序之前问一句，**今天本该参与比较的股票，去向都能说清楚吗？**
+
+下面只讨论数据质量。所有股票代号、涨幅和样例记录都是为复现实验构造的，无需账号就能运行。
+
+## 两张表各自能回答什么
+
+[Tushare 的 daily 文档](https://tushare.pro/document/2?doc_id=27)说明，A 股日线是未复权行情，停牌期间不提供数据。由此可以解释为什么一只整日停牌的股票可能没有日线。反过来，光看一条缺失的日线，却无法知道它为什么缺失。
+
+我会按同一交易日分别读取行情和停复牌记录，保留完整的证券代码与交易所后缀。下面的取数示例适用于已有相应权限的账号。实际排查一个具体日期时，把环境变量里的日期设成已经收盘的交易日。
+
+```python
+import os
+import tushare as ts
+
+pro = ts.pro_api(os.environ["TUSHARE_TOKEN"])
+day = os.environ["TRADE_DATE"]  # YYYYMMDD
+
+bars = pro.daily(
+    trade_date=day,
+    fields="ts_code,trade_date,close,pct_chg",
+)
+events = pro.suspend_d(
+    trade_date=day,
+    fields="ts_code,trade_date,suspend_type,suspend_timing",
+)
+```
+
+这里特意没有只筛选停牌记录。[suspend_d](https://tushare.pro/document/2?doc_id=214) 的 `suspend_type` 用 S 表示停牌、R 表示复牌。日内停牌还会给出 `suspend_timing`。如果在取数时就丢掉 R，后面很难发现同一天还有复牌事件。如果看到 S 就排除股票，又会误伤当天有过正常交易的标的。
+
+这两个接口的权限要求也不同。即使日线可以正常获取，停复牌查询也可能因权限或频率限制失败。用 [Tushare HTTP 接口](https://tushare.pro/document/1?doc_id=130) 时，我会同时检查业务返回码和分页状态。拿到 HTTP 200 之后还要看 `code`、`msg` 和 `has_more`。遇到 40203 先区分权限不足和调用过频。把异常捕获后直接返回一张空表，会把这两种情况都藏起来。
+
+## 先固定分母，再做差集
+
+设当天按研究规则应覆盖的股票集合为 U，拥有有效日线的集合为 B，具有明确整日停牌记录的集合为 H。先检查 B 和 H 是否重叠，再看 U 中还有哪些代码既不在 B 里，也不在 H 里。
+
+最容易写错的是 U。用当天 `daily` 返回的股票来定义 U，会让每次检查都得到零缺口。回放历史时，用今天的上市名单倒推 U，又可能丢掉当时存在、后来退市的股票。这里假设调用方已经按交易日准备好了名单，且只传入已核验日期、代码、价格和唯一性的日线。
+
+下面用四个虚构代号写一个可以单独运行的例子。输入是普通 Python 列表，便于把异常情况也写成测试。
+
+```python
+from collections import defaultdict
+
+
+def reconcile(universe, bars, events, day):
+    by_code = defaultdict(list)
+    if events is not None:
+        for code, date, kind, timing in events:
+            if date != day or code not in universe:
+                raise ValueError("停复牌记录超出本次核对范围")
+            by_code[code].append((kind, timing))
+
+    result = {}
+    for code in sorted(universe):
+        rows = by_code[code]
+        halted = [
+            kind == "S" and timing in (None, "")
+            for kind, timing in rows
+        ]
+        if any(halted) and (code in bars or len(rows) != 1):
+            result[code] = "证据冲突"
+        elif any(halted):
+            result[code] = "整日停牌"
+        elif code in bars:
+            result[code] = "有日线"
+        elif events is None:
+            result[code] = "状态查询失败"
+        else:
+            result[code] = "缺少日线依据"
+    return result
+
+
+day = "20250106"
+universe = {"A", "B", "C", "D"}
+bars = {"A": 3.0, "B": 2.0}
+events = [("C", day, "S", None)]
+
+print(reconcile(universe, bars, events, day))
+# {'A': '有日线', 'B': '有日线', 'C': '整日停牌', 'D': '缺少日线依据'}
+
+assert reconcile(universe, bars, None, day)["C"] == "状态查询失败"
+assert reconcile(universe, bars, [], day)["C"] == "缺少日线依据"
+assert reconcile(universe, bars, events + [
+    ("D", day, "S", "09:30-10:30")
+], day)["D"] == "缺少日线依据"
+assert reconcile(universe, bars, events + [
+    ("C", day, "R", None)
+], day)["C"] == "证据冲突"
+
+revised = dict(bars, D=4.0)
+audit = reconcile(universe, revised, events, day)
+assert set(audit.values()) <= {"有日线", "整日停牌"}
+print(sorted(revised, key=lambda s: (-revised[s], s))[:2])
+# ['D', 'A']
+```
+
+从 DataFrame 转换到这个例子时，先用 `trade_date` 和 `ts_code` 限定范围。把 `suspend_timing` 列中真正的缺失值规范成 Python 的 `None`，保留非空时段。字符串 `"None"` 和 `"nan"` 都不能当作空值。日线转字典前也要先查重复键，否则后写入的一条会把前一条覆盖掉。
+
+这段代码采用保守的判定方式。即使 C 有明确的停牌记录，一旦又读到 C 当天的日线，也要保留两份原始响应并查明冲突。生产环境还需要检查数据版本、交易所、上市区间、返回字段和适用的数据源规则。示例只演示对账步骤。
+
+## 一个缺口影响多大的范围
+
+D 的日线缺失时，一个依赖全市场排序的任务无法确定第二名是谁。此时界面显示「筛选未完成，1 个代码待核实」，比显示「0 个候选」有用得多。后者会让读者误以为所有股票都已经算过。
+
+如果另一个任务只检查 A 自身的数据是否连续，D 的缺口通常不影响它。若这个任务还要比较 A 与全市场的相对强弱，D 就重新成为它的输入。判断依据是计算实际依赖的数据。
+
+做多源对照时，我还会注意两件事。第一，两个 SDK 可能转发同一上游的响应，换一个包名并不能多得到一份独立证据。第二，公告里的预计复牌日和实际复牌事件需要分别保存。不能用后来才看到的复牌结果去证明早先的程序当时已经知道答案。
+
+## 怎样保留一条可以复查的结论
+
+回到开头的例子，我会保留两次运行。第一次记下名单、原始响应、未解释的 D 和停止排名的原因。第二次引用补回的日线，得到 D 和 A。两次运行共享同一个行情日期，却有不同的数据可用时间。
+
+下次排查时，只要把两次运行的名单和逐股对账结果并排放在一起，就能定位差异来自 D。比起在排名结果里寻找一个消失的 B，这个排查路径短得多。
